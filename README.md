@@ -19,6 +19,11 @@ A local Windows desktop app for working with PDFs. Everything runs offline; no f
 | `-4`   | pages 1 to 4         |
 | `5-1`  | pages 5 to 1, reversed |
 
+## Download
+
+Get `PDF-Toolkit.exe` from the [Releases](../../releases) page. It's a single file that needs no installation.
+Windows SmartScreen may warn the first time because the file isn't code-signed: click *More info → Run anyway*.
+
 ## Run from source
 
 Requires Python 3.10+.
@@ -46,6 +51,6 @@ The output is `dist\PDF Toolkit.exe`, a single file that runs without Python.
 | `make_icon.py` | Generates `icon.ico` for the build |
 | `build.bat` / `run.bat` | Build the exe / run from source |
 
-## License note
+## License
 
-The app uses [PyMuPDF](https://pymupdf.readthedocs.io/), which is AGPL-3.0 licensed (commercial licenses are also available). Personal use is fine. Check the license before distributing the app.
+[GNU AGPL-3.0](LICENSE). The app uses [PyMuPDF](https://pymupdf.readthedocs.io/), which is also AGPL-3.0 licensed.
