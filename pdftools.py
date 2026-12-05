@@ -1,7 +1,9 @@
 """Core PDF operations (no GUI code). Built on PyMuPDF."""
 from __future__ import annotations
 
+import functools
 import os
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -24,16 +26,44 @@ class PdfToolError(Exception):
     """User-facing error with a readable message."""
 
 
+# MuPDF is not thread-safe: every public operation (and GUI thumbnail rendering) holds this lock.
+LOCK = threading.RLock()
+
+
+def _locked(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 # --------------------------------------------------------------------------- #
 # Page range parsing
 # --------------------------------------------------------------------------- #
 def parse_range(text: str, page_count: int) -> list[int]:
     """Parse a 1-based page range string into 0-based page indices.
 
-    Accepts e.g. "1-3, 5, 8-", "-4", "10-7" (reversed), "" / "all" (all pages).
+    Accepts e.g. "1-3, 5, 8-", "-4", "10-7" (reversed), "" / "all" (all pages),
+    and exclusions: "all except 5", "1-20 except 3, 9-10", "except 1".
+    Pages are returned in the order typed; overlaps are kept (duplicates).
     """
     text = (text or "").strip().lower()
+    if "except" in text:
+        base, _, excl = text.partition("except")
+        if "except" in excl:
+            raise PdfToolError("Use 'except' only once")
+        if not excl.strip():
+            raise PdfToolError("Say which pages to leave out after 'except'")
+        keep = parse_range(base, page_count)
+        drop = set(parse_range(excl, page_count))
+        pages = [p for p in keep if p not in drop]
+        if not pages:
+            raise PdfToolError("No pages left after 'except'")
+        return pages
     if text in ("", "all", "*"):
+        if page_count < 1:
+            raise PdfToolError("Document has no pages")
         return list(range(page_count))
 
     pages: list[int] = []
@@ -67,11 +97,60 @@ def _page_num(token: str, page_count: int) -> int:
 
 
 def parse_groups(text: str, page_count: int) -> list[list[int]]:
-    """Parse ';'-separated groups, e.g. "1-3; 4-6; 7-" -> list of page lists."""
-    groups = [g for g in (text or "").split(";") if g.strip()]
+    """Parse groups separated by new lines or ';' -> one page list per output file."""
+    groups = [g for g in (text or "").replace("\n", ";").split(";") if g.strip()]
     if not groups:
-        raise PdfToolError("Enter at least one group, e.g. 1-3; 4-6")
-    return [parse_range(g, page_count) for g in groups]
+        raise PdfToolError("Enter at least one group, e.g. 1-3 on one line, 4-6 on the next")
+    out = []
+    for n, g in enumerate(groups, 1):
+        try:
+            out.append(parse_range(g, page_count))
+        except PdfToolError as e:
+            raise PdfToolError(f"Group {n} ('{g.strip()}'): {e}") from e
+    return out
+
+
+def find_duplicates(pages: list[int]) -> list[int]:
+    """Sorted unique pages that occur more than once."""
+    seen, dup = set(), set()
+    for p in pages:
+        (dup if p in seen else seen).add(p)
+    return sorted(dup)
+
+
+def format_pages(pages: list[int]) -> str:
+    """Human label for 0-based pages (sorted, unique), e.g. '1–3, 7, 9–12'."""
+    pages = sorted(set(pages))
+    parts, i = [], 0
+    while i < len(pages):
+        j = i
+        while j + 1 < len(pages) and pages[j + 1] == pages[j] + 1:
+            j += 1
+        parts.append(f"{pages[i] + 1}" if i == j else f"{pages[i] + 1}–{pages[j] + 1}")
+        i = j + 1
+    return ", ".join(parts)
+
+
+def format_sequence(pages: list[int], limit: int = 60) -> str:
+    """Label for 0-based pages in the given order, e.g. '1–10, 5–20' (shortened if long)."""
+    parts, i = [], 0
+    while i < len(pages):
+        j = i
+        step = 1 if (i + 1 < len(pages) and pages[i + 1] >= pages[i]) else -1
+        while j + 1 < len(pages) and pages[j + 1] == pages[j] + step:
+            j += 1
+        parts.append(f"{pages[i] + 1}" if i == j else f"{pages[i] + 1}–{pages[j] + 1}")
+        i = j + 1
+    s = ", ".join(parts)
+    return s if len(s) <= limit else s[: limit - 1].rsplit(",", 1)[0] + ", …"
+
+
+def range_note(pages: list[int]) -> str:
+    """Informational note about duplicates ('' if none)."""
+    dup = find_duplicates(pages)
+    if not dup:
+        return ""
+    return f"page{'s' if len(dup) > 1 else ''} {format_pages(dup)} included more than once"
 
 
 def describe_pages(pages: list[int]) -> str:
@@ -99,14 +178,17 @@ def file_kind(path: str) -> str | None:
     return None
 
 
+@_locked
 def needs_password(path: str) -> bool:
     with pymupdf.open(path) as doc:
         return bool(doc.needs_pass)
 
 
+@_locked
 def open_pdf(path: str, password: str | None = None) -> pymupdf.Document:
     try:
-        doc = pymupdf.open(path)
+        # Read into memory so the file isn't locked (lets us save over the original on Windows).
+        doc = pymupdf.open("pdf", Path(path).read_bytes())
     except Exception as e:  # noqa: BLE001
         raise PdfToolError(f"Cannot open '{Path(path).name}': {e}") from e
     if doc.needs_pass:
@@ -119,11 +201,13 @@ def open_pdf(path: str, password: str | None = None) -> pymupdf.Document:
     return doc
 
 
+@_locked
 def check_password(path: str, password: str) -> bool:
     with pymupdf.open(path) as doc:
         return not doc.needs_pass or bool(doc.authenticate(password))
 
 
+@_locked
 def page_count(path: str, password: str | None = None) -> int:
     kind = file_kind(path)
     if kind == "pdf":
@@ -138,6 +222,7 @@ def page_count(path: str, password: str | None = None) -> int:
     raise PdfToolError(f"Unsupported file type: {Path(path).name}")
 
 
+@_locked
 def image_to_pdf(path: str, page_size: str = "A4", margin: float = 0) -> pymupdf.Document:
     """Convert an image (all frames) to a PDF document.
 
@@ -197,6 +282,7 @@ def _save(doc: pymupdf.Document, output: str, optimize: bool = True, **kw) -> No
         raise PdfToolError(f"Could not save '{output}': {e}") from e
 
 
+@_locked
 def merge(items: list[MergeItem], output: str, *, bookmarks: bool = True,
           optimize: bool = True, image_page_size: str = "A4",
           progress: Progress = None) -> int:
@@ -261,6 +347,7 @@ def _write_pages(src: pymupdf.Document, pages: list[int], output: str) -> None:
         out.close()
 
 
+@_locked
 def extract(path: str, page_range: str, output: str, password: str | None = None) -> int:
     _check_not_overwriting(output, [path])
     with open_pdf(path, password) as src:
@@ -269,6 +356,7 @@ def extract(path: str, page_range: str, output: str, password: str | None = None
         return len(pages)
 
 
+@_locked
 def split(path: str, out_dir: str, mode: str, *, every_n: int = 1, groups: str = "",
           password: str | None = None, progress: Progress = None) -> list[str]:
     """Split a PDF. mode: 'single' | 'every_n' | 'groups'. Returns created files."""
@@ -315,6 +403,7 @@ COMPRESS_LEVELS = {
 }
 
 
+@_locked
 def compress(path: str, output: str, level: str, password: str | None = None,
              progress: Progress = None) -> tuple[int, int]:
     """Compress a PDF. Returns (size_before, size_after) in bytes."""
@@ -339,6 +428,7 @@ def compress(path: str, output: str, level: str, password: str | None = None,
 # --------------------------------------------------------------------------- #
 # Security
 # --------------------------------------------------------------------------- #
+@_locked
 def protect(path: str, output: str, user_pw: str, owner_pw: str | None = None, *,
             allow_print: bool = True, allow_copy: bool = True, allow_modify: bool = False,
             password: str | None = None) -> None:
@@ -359,12 +449,320 @@ def protect(path: str, output: str, user_pw: str, owner_pw: str | None = None, *
               user_pw=user_pw, owner_pw=owner_pw or user_pw, permissions=perms)
 
 
+@_locked
 def unprotect(path: str, output: str, password: str) -> None:
     _check_not_overwriting(output, [path])
     with open_pdf(path, password) as doc:
         if not (doc.metadata or {}).get("encryption"):
             raise PdfToolError("This PDF is not password-protected.")
         _save(doc, output, encryption=pymupdf.PDF_ENCRYPT_NONE)
+
+
+# --------------------------------------------------------------------------- #
+# Safe saving (allows overwriting the input file)
+# --------------------------------------------------------------------------- #
+def _save_atomic(doc: pymupdf.Document, output: str, optimize: bool = True, **kw) -> None:
+    """Save to a temp file next to output, then replace. Safe even if output is an input."""
+    folder = os.path.dirname(os.path.abspath(output)) or "."
+    tmp = os.path.join(folder, f".~{Path(output).stem}.{os.getpid()}.tmp")
+    try:
+        _save(doc, tmp, optimize, **kw)
+        try:
+            os.replace(tmp, output)
+        except PermissionError as e:
+            raise PdfToolError(f"Could not write '{output}'. Is it open in another program?") from e
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+# --------------------------------------------------------------------------- #
+# Delete / rotate / rebuild
+# --------------------------------------------------------------------------- #
+@_locked
+def delete_pages(path: str, page_range: str, output: str, password: str | None = None,
+                 progress: Progress = None) -> int:
+    """Remove pages. Returns number of remaining pages."""
+    with open_pdf(path, password) as doc:
+        drop = sorted(set(parse_range(page_range, doc.page_count)))
+        if len(drop) >= doc.page_count:
+            raise PdfToolError("You can't delete every page.")
+        doc.delete_pages(drop)
+        _save_atomic(doc, output)
+        return doc.page_count
+
+
+@_locked
+def rotate_pages(path: str, page_range: str, angle: int, output: str,
+                 password: str | None = None, progress: Progress = None) -> int:
+    """Rotate pages clockwise by angle (90/180/270). Returns number of pages rotated."""
+    if angle % 90:
+        raise PdfToolError("Angle must be a multiple of 90°")
+    with open_pdf(path, password) as doc:
+        pages = sorted(set(parse_range(page_range, doc.page_count)))
+        for p in pages:
+            page = doc[p]
+            page.set_rotation((page.rotation + angle) % 360)
+        _save_atomic(doc, output)
+        return len(pages)
+
+
+@dataclass
+class Source:
+    """A document used by the page editor: a PDF path (+password) or in-memory PDF bytes."""
+    name: str
+    path: str = ""
+    password: str | None = None
+    data: bytes | None = None
+
+    def open(self) -> pymupdf.Document:
+        if self.data is not None:
+            return pymupdf.open("pdf", self.data)
+        return open_pdf(self.path, self.password)
+
+
+@_locked
+def source_from_file(path: str, password: str | None = None, image_page_size: str = "A4") -> Source:
+    kind = file_kind(path)
+    if kind == "pdf":
+        return Source(Path(path).name, path, password)
+    if kind == "image":
+        with image_to_pdf(path, image_page_size) as d:
+            return Source(Path(path).name, path, None, d.tobytes())
+    raise PdfToolError(f"Unsupported file type: {Path(path).name}")
+
+
+@_locked
+def build_from_pages(sources: list[Source], pages: list[tuple[int, int, int]], output: str,
+                     progress: Progress = None) -> int:
+    """Build a PDF from (source_index, page_index, extra_rotation) tuples."""
+    if not pages:
+        raise PdfToolError("There are no pages to save.")
+    out = pymupdf.open()
+    opened: dict[int, pymupdf.Document] = {}
+    try:
+        for k, (si, pi, rot) in enumerate(pages):
+            if si not in opened:
+                opened[si] = sources[si].open()
+            src = opened[si]
+            out.insert_pdf(src, from_page=pi, to_page=pi)
+            if rot:
+                page = out[out.page_count - 1]
+                page.set_rotation((page.rotation + rot) % 360)
+            if progress and k % 50 == 0:
+                progress(f"Building page {k + 1}/{len(pages)}…")
+        for d in opened.values():
+            d.close()
+        opened.clear()
+        if progress:
+            progress("Saving…")
+        _save_atomic(out, output)
+        return out.page_count
+    finally:
+        for d in opened.values():
+            d.close()
+        out.close()
+
+
+# --------------------------------------------------------------------------- #
+# Stamping helpers (page numbers / watermarks)
+# --------------------------------------------------------------------------- #
+def _to_page(page: pymupdf.Page, point: pymupdf.Point) -> pymupdf.Point:
+    """Convert a point in the *visible* (rotated) page space to unrotated PDF space."""
+    return point * page.derotation_matrix
+
+
+def _visible_rect(page: pymupdf.Page) -> pymupdf.Rect:
+    """Page rectangle as the user sees it (width/height swapped for 90/270 rotation)."""
+    r = page.rect  # PyMuPDF's page.rect already reflects rotation
+    return pymupdf.Rect(0, 0, r.width, r.height)
+
+
+def _hex_to_rgb(color: str) -> tuple[float, float, float]:
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) / 255 for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def _insert_text_visible(page, x, y, text, fontsize, color, opacity=1.0, angle=0.0,
+                         overlay=True):
+    """Insert text whose baseline-left is at visible (x, y), rotated by angle° counter-clockwise
+    as seen on screen, correct for any page rotation."""
+    p = _to_page(page, pymupdf.Point(x, y))
+    # Visible rotation + page rotation -> rotation in unrotated space.
+    m = pymupdf.Matrix(angle + page.rotation) if (angle or page.rotation) else None
+    kw = dict(fontsize=fontsize, fontname="helv", color=color, fill_opacity=opacity,
+              stroke_opacity=opacity, overlay=overlay)
+    if m is not None:
+        kw["morph"] = (p, m)
+    page.insert_text(p, text, **kw)
+
+
+POSITIONS = ["Bottom center", "Bottom right", "Bottom left", "Top center", "Top right", "Top left"]
+NUMBER_FORMATS = ["Page {n} of {total}", "{n}", "{n} / {total}", "- {n} -", "Page {n}"]
+
+
+@_locked
+def add_page_numbers(path: str, output: str, *, fmt: str = "Page {n} of {total}",
+                     position: str = "Bottom center", fontsize: float = 10, start: int = 1,
+                     page_range: str = "", margin: float = 28, color: str = "#333333",
+                     password: str | None = None, progress: Progress = None) -> int:
+    """Stamp page numbers on the selected pages. {n} counts from `start` across selected pages."""
+    if "{n}" not in fmt:
+        raise PdfToolError("The format must contain {n}")
+    rgb = _hex_to_rgb(color)
+    with open_pdf(path, password) as doc:
+        pages = sorted(set(parse_range(page_range, doc.page_count)))
+        total = start + len(pages) - 1
+        for k, p in enumerate(pages):
+            page = doc[p]
+            text = fmt.replace("{n}", str(start + k)).replace("{total}", str(total))
+            vr = _visible_rect(page)
+            w = pymupdf.get_text_length(text, fontname="helv", fontsize=fontsize)
+            vert, horiz = position.lower().split()
+            y = margin + fontsize if vert == "top" else vr.height - margin
+            x = {"left": margin, "right": vr.width - margin - w}.get(horiz, (vr.width - w) / 2)
+            _insert_text_visible(page, x, y, text, fontsize, rgb)
+        _save_atomic(doc, output)
+        return len(pages)
+
+
+@_locked
+def add_text_watermark(path: str, output: str, text: str, *, fontsize: float = 0,
+                       opacity: float = 0.25, angle: float = 45, color: str = "#888888",
+                       behind: bool = False, page_range: str = "",
+                       password: str | None = None, progress: Progress = None) -> int:
+    """Centered text watermark. fontsize 0 = auto-fit to the page."""
+    import math
+    if not text.strip():
+        raise PdfToolError("Enter watermark text.")
+    rgb = _hex_to_rgb(color)
+    unit = pymupdf.get_text_length(text, fontname="helv", fontsize=1)
+    with open_pdf(path, password) as doc:
+        pages = sorted(set(parse_range(page_range, doc.page_count)))
+        for p in pages:
+            page = doc[p]
+            vr = _visible_rect(page)
+            a = math.radians(angle)
+            if fontsize:
+                fs = fontsize
+            else:  # longest line through the centre at this angle, 70% of it
+                c, s = abs(math.cos(a)), abs(math.sin(a))
+                length = min(vr.width / c if c > 1e-6 else 1e9, vr.height / s if s > 1e-6 else 1e9)
+                fs = max(8, min(200, 0.7 * length / unit))
+            w = unit * fs
+            # baseline-left so that the text box is centred on the page centre
+            cx, cy = vr.width / 2, vr.height / 2
+            dx, dy = -w / 2, fs * 0.35  # left by half width, down by ~ half cap height
+            x = cx + dx * math.cos(a) + dy * math.sin(a)
+            y = cy - dx * math.sin(a) + dy * math.cos(a)
+            _insert_text_visible(page, x, y, text, fs, rgb, opacity, angle, overlay=not behind)
+        _save_atomic(doc, output)
+        return len(pages)
+
+
+@_locked
+def add_image_watermark(path: str, output: str, image_path: str, *, scale: float = 0.5,
+                        opacity: float = 0.3, behind: bool = False, page_range: str = "",
+                        password: str | None = None, progress: Progress = None) -> int:
+    """Centered image watermark. scale = fraction of page width."""
+    try:
+        pix = pymupdf.Pixmap(image_path)
+    except Exception as e:  # noqa: BLE001
+        raise PdfToolError(f"Cannot read image: {e}") from e
+    if pix.colorspace and pix.colorspace.n not in (1, 3):
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    if opacity < 1:
+        if not pix.alpha:
+            pix = pymupdf.Pixmap(pix, 1)
+            pix.set_alpha(bytes([255]) * (pix.width * pix.height))
+        n = pix.n
+        alpha = bytes(pix.samples)[n - 1::n]
+        table = bytes(int(v * opacity) for v in range(256))
+        pix.set_alpha(alpha.translate(table))
+    img = pix.tobytes("png")
+    aspect = pix.height / pix.width
+    with open_pdf(path, password) as doc:
+        pages = sorted(set(parse_range(page_range, doc.page_count)))
+        xref = 0
+        for p in pages:
+            page = doc[p]
+            vr = _visible_rect(page)
+            w = vr.width * scale
+            h = w * aspect
+            if h > vr.height * 0.95:
+                h = vr.height * 0.95
+                w = h / aspect
+            vis = pymupdf.Rect((vr.width - w) / 2, (vr.height - h) / 2,
+                               (vr.width + w) / 2, (vr.height + h) / 2)
+            rect = vis * page.derotation_matrix
+            rect.normalize()
+            # rotate image so it appears upright on rotated pages
+            xref = page.insert_image(rect, stream=img if not xref else None, xref=xref,
+                                     overlay=not behind, rotate=page.rotation,
+                                     keep_proportion=True)
+        _save_atomic(doc, output)
+        return len(pages)
+
+
+# --------------------------------------------------------------------------- #
+# Export images / metadata
+# --------------------------------------------------------------------------- #
+@_locked
+def export_images(path: str, out_dir: str, *, page_range: str = "", fmt: str = "png",
+                  dpi: int = 150, quality: int = 90, password: str | None = None,
+                  progress: Progress = None) -> list[str]:
+    fmt = fmt.lower()
+    if fmt not in ("png", "jpg"):
+        raise PdfToolError("Format must be PNG or JPG")
+    os.makedirs(out_dir, exist_ok=True)
+    stem = Path(path).stem
+    created = []
+    with open_pdf(path, password) as doc:
+        pages = sorted(set(parse_range(page_range, doc.page_count)))
+        width = max(3, len(str(doc.page_count)))
+        for k, p in enumerate(pages, 1):
+            if progress:
+                progress(f"Exporting page {k}/{len(pages)}…")
+            pix = doc[p].get_pixmap(dpi=dpi, alpha=False)
+            out = os.path.join(out_dir, f"{stem}_page_{p + 1:0{width}d}.{fmt}")
+            if fmt == "jpg":
+                pix.save(out, jpg_quality=quality)
+            else:
+                pix.save(out)
+            created.append(out)
+    return created
+
+
+META_FIELDS = ["title", "author", "subject", "keywords", "creator", "producer"]
+
+
+@_locked
+def get_metadata(path: str, password: str | None = None) -> dict[str, str]:
+    with open_pdf(path, password) as doc:
+        m = doc.metadata or {}
+        return {k: m.get(k) or "" for k in META_FIELDS}
+
+
+@_locked
+def set_metadata(path: str, output: str, meta: dict[str, str], *, strip_all: bool = False,
+                 password: str | None = None, progress: Progress = None) -> None:
+    with open_pdf(path, password) as doc:
+        if strip_all:
+            doc.set_metadata({})
+            doc.del_xml_metadata()
+        else:
+            current = doc.metadata or {}
+            new = {k: current.get(k) or "" for k in
+                   ("format", "title", "author", "subject", "keywords", "creator", "producer",
+                    "creationDate", "modDate", "trapped", "encryption")}
+            new.update({k: meta.get(k, "") for k in META_FIELDS})
+            doc.set_metadata({k: v for k, v in new.items() if k in
+                              ("title", "author", "subject", "keywords", "creator", "producer",
+                               "creationDate", "modDate", "trapped")})
+        _save_atomic(doc, output)
 
 
 def human_size(n: int) -> str:

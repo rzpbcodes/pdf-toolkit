@@ -13,3 +13,6 @@ venv/
 Thumbs.db
 desktop.ini
 .vscode/
+
+# Generated at build time
+version_info.txt
